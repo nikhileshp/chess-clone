@@ -2,7 +2,8 @@
  *
  * Local move legality runs in the browser via chess.js. The bot's reply is
  * fetched from /predict on the HF Space. First request is slow (~10s) while
- * the model loads; subsequent calls are ~1-2s.
+ * the model loads, and up to a minute or more if the Space was asleep, so
+ * transient failures are retried (see postWithRetry); later calls are ~1-2s.
  */
 (function () {
   'use strict';
@@ -120,23 +121,70 @@
     board.position(game.fen());
   }
 
+  // The HF Space sleeps when idle and takes 30-90s to wake (plus ~10s to load
+  // the model on the first move). Retry transient failures for up to
+  // WAKE_BUDGET_MS instead of giving up on the first error.
+  var WAKE_BUDGET_MS = 180000;
+  var ATTEMPT_TIMEOUT_MS = 60000;
+  var requestGen = 0; // bumped by newGame/undo so stale replies are ignored
+
+  function isTransient(status) {
+    return status === 0 || status === 408 || status === 429 || status >= 500;
+  }
+
+  function postOnce(body) {
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, ATTEMPT_TIMEOUT_MS) : null;
+    return fetch(INFERENCE_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body,
+      signal: ctrl ? ctrl.signal : undefined,
+    })
+      .then(function (res) {
+        if (res.ok) return res.json();
+        return res.text().then(function (t) {
+          var e = new Error('HTTP ' + res.status + ': ' + (t || res.statusText).slice(0, 200));
+          e.status = res.status;
+          throw e;
+        });
+      }, function (err) {
+        // Network error, CORS failure on a sleeping Space's error page, or abort.
+        var e = new Error(err && err.name === 'AbortError' ? 'request timed out' : (err && err.message) || 'network error');
+        e.status = 0;
+        throw e;
+      })
+      .finally(function () { if (timer) clearTimeout(timer); });
+  }
+
+  function postWithRetry(body, gen) {
+    var started = Date.now();
+    var delay = 3000;
+    var attempt = 0;
+    function tryIt() {
+      attempt += 1;
+      return postOnce(body).catch(function (err) {
+        var elapsed = Date.now() - started;
+        if (gen !== requestGen || !isTransient(err.status) || elapsed + delay > WAKE_BUDGET_MS) throw err;
+        setStatus('Waking the bot up (this can take a minute after it has been idle)… attempt ' + (attempt + 1));
+        return new Promise(function (r) { setTimeout(r, delay); }).then(function () {
+          delay = Math.min(delay * 2, 20000);
+          if (gen !== requestGen) throw err;
+          return tryIt();
+        });
+      });
+    }
+    return tryIt();
+  }
+
   function requestBotMove() {
     var elo = parseInt($eloIn.value, 10);
     if (isNaN(elo)) elo = 1600;
-    fetch(INFERENCE_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fen: game.fen(), opponent_elo: elo }),
-    })
-      .then(function (res) {
-        if (!res.ok) {
-          return res.text().then(function (t) {
-            throw new Error('HTTP ' + res.status + ': ' + (t || res.statusText));
-          });
-        }
-        return res.json();
-      })
+    var gen = ++requestGen;
+    var fenAtRequest = game.fen();
+    postWithRetry(JSON.stringify({ fen: fenAtRequest, opponent_elo: elo }), gen)
       .then(function (data) {
+        if (gen !== requestGen || game.fen() !== fenAtRequest) return; // game was reset meanwhile
         var mv = game.move({
           from: data.move.slice(0, 2),
           to: data.move.slice(2, 4),
@@ -156,20 +204,36 @@
         }
       })
       .catch(function (err) {
+        if (gen !== requestGen) return;
         console.error(err);
-        setStatus('Could not reach the bot: ' + err.message + '. The HF Space may be sleeping; retry in a few seconds.', 'error');
+        setStatus('Could not reach the bot: ' + err.message + '. Try your move again, or start a new game.', 'error');
         // Roll back the human move so they can try again
-        game.undo();
-        board.position(game.fen());
-        renderMoves();
+        if (game.fen() === fenAtRequest) {
+          game.undo();
+          board.position(game.fen());
+          renderMoves();
+        }
       })
       .finally(function () {
+        if (gen !== requestGen) return;
         setSpinner(false);
         botBusy = false;
       });
   }
 
+  // Start waking a sleeping Space as soon as the page opens, so the first
+  // move doesn't pay the whole cold start. Fire-and-forget.
+  function warmUp() {
+    try {
+      fetch(INFERENCE_URL.replace(/\/predict\/?$/, '/health'), { method: 'GET', mode: 'no-cors', cache: 'no-store' })
+        .catch(function () {});
+    } catch (e) { /* ignore */ }
+  }
+
   function newGame() {
+    requestGen += 1; // drop any in-flight reply from the previous game
+    botBusy = false;
+    setSpinner(false);
     game = new Chess();
     humanColor = $colorSel.value;
     board.orientation(humanColor);
@@ -225,7 +289,8 @@
       setStatus('Click "New game" to start as ' + humanColor + '.');
     });
 
-    setStatus('Your move (you are White). The bot may take ~10s on its first reply while waking up.');
+    setStatus('Your move (you are White). The bot may take up to a minute on its first reply if it has been idle.');
+    warmUp();
   }
 
   if (document.readyState === 'loading') {

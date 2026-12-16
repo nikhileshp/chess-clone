@@ -4,18 +4,25 @@ name: keepalive-hf-space
 # Free cpu-basic Spaces auto-sleep on inbound-HTTP idle; lichess-bot's outbound
 # polling alone doesn't count as activity, so without this the bot disconnects
 # from Lichess after ~48h.
+#
+# GitHub also disables scheduled workflows in a repo with no activity for 60
+# days (this one was turned off on 2026-11-24, and the bot went to sleep with
+# it). The daily run below re-enables this workflow through the API, which
+# resets that 60-day timer, so the ping keeps running without needing commits.
 
 on:
   schedule:
     - cron: "*/5 * * * *"
+    - cron: "17 4 * * *"   # daily: keep this workflow from being auto-disabled
   workflow_dispatch:
 
 concurrency:
-  group: keepalive-hf-space
+  group: keepalive-hf-space-${{ github.event.schedule == '17 4 * * *' && 'renew' || 'ping' }}
   cancel-in-progress: true
 
 jobs:
   ping:
+    if: github.event.schedule != '17 4 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -29,3 +36,19 @@ jobs:
           head -c 500 /tmp/body || true
           echo
           [ "$code" = "200" ]
+
+  renew:
+    # Runs on the daily schedule and on manual dispatch.
+    if: github.event.schedule == '17 4 * * *' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable this workflow (resets GitHub's 60-day inactivity timer)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/keepalive.yml/enable"
+          echo "keepalive workflow re-enabled"
